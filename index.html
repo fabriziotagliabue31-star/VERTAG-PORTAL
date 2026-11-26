@@ -927,13 +927,311 @@ document.addEventListener('input', e => {
   if (e.target.id === 'nsearch') { S.buscaNota = e.target.value; $('#notesgrid').innerHTML = gridNotas(); }
 });
 
+/* ----- prospectos ----- */
+const CANALES = { whatsapp: 'WhatsApp', email: 'Mail', instagram: 'Instagram' };
+L.pros = { nuevo: 'Nuevo', contactado: 'Contactado', respondio: 'Respondió', reunion: 'Reunión agendada', propuesta: 'Propuesta enviada', ganado: 'Ganado', perdido: 'Perdido' };
+
+async function loadProspectos() {
+  const [pr, pl, pf] = await Promise.all([
+    sb.from('prospectos').select('*').order('created_at', { ascending: false }),
+    sb.from('plantillas_mensaje').select('*').order('created_at'),
+    sb.from('perfiles').select('id,titulo')
+  ]);
+  const err = pr.error || pl.error;
+  S.prosError = err ? err.message : '';
+  S.prospectos = pr.data || []; S.plantillas = pl.data || [];
+  // "titulo" es una columna nueva: si todavía no existe, no rompe nada
+  if (!pf.error) (pf.data || []).forEach(x => { if (S.perfiles[x.id]) S.perfiles[x.id].titulo = x.titulo; });
+}
+
+/* motor de mensajes: {{variable}} y segmentos opcionales [[ ... ]] */
+function armarMensaje(texto, vars) {
+  let t = (texto || '').replace(/\[\[([\s\S]*?)\]\]/g, (m, inner) => {
+    const usadas = [...inner.matchAll(/\{\{\s*(\w+)\s*\}\}/g)].map(x => x[1]);
+    return usadas.some(k => !String(vars[k] || '').trim()) ? '' : inner;
+  });
+  t = t.replace(/\{\{\s*(\w+)\s*\}\}/g, (m, k) => String(vars[k] || '').trim());
+  return t.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').replace(/[ \t]{2,}/g, ' ').trim();
+}
+function remitentes() { return Object.values(S.perfiles).filter(p => p.rol === 'admin'); }
+function datosPros(live) {
+  const base = S.editPros && S.editPros !== 'new' ? (S.prospectos.find(p => p.id === S.editPros) || {}) : {};
+  const f = live && document.getElementById('fpros');
+  if (!f) return base;
+  const g = n => (f.elements[n]?.value || '').trim();
+  return { ...base, nombre: g('nombre'), empresa: g('empresa'), rubro: g('rubro'), telefono: g('telefono'), email: g('email'), instagram: g('instagram') };
+}
+function varsMensaje(p) {
+  const rid = S.genRemitente || S.session.user.id;
+  const r = S.perfiles[rid] || S.perfil || {};
+  const nombreRem = (r.nombre || '').trim();
+  return {
+    nombre: ((p.nombre || '').split(/\s+/)[0] || ''), empresa: p.empresa || '', rubro: p.rubro || '',
+    remitente: nombreRem, titulo: (r.titulo || '').trim(), agenda_link: AGENDA_LINK
+  };
+}
+function plantillaActual() {
+  return S.plantillas.find(x => x.id === S.genPlantilla) || S.plantillas[0] || null;
+}
+function textoGenerado(live) {
+  const pl = plantillaActual(); if (!pl) return '';
+  let t = armarMensaje(pl.texto, varsMensaje(datosPros(live)));
+  return t;
+}
+function waNumero(tel) {
+  let d = String(tel || '').replace(/\D/g, '').replace(/^0+/, '');
+  if (!d) return '';
+  if (d.startsWith('54') || d.startsWith('595')) return d;
+  return '549' + d.replace(/^15/, '');
+}
+function partesMail(texto) {
+  const m = texto.match(/^\s*asunto:\s*(.*)\n+([\s\S]*)$/i);
+  return m ? { asunto: m[1].trim(), cuerpo: m[2].trim() } : { asunto: 'Vertag Solutions', cuerpo: texto };
+}
+
+function vProspectos() {
+  if (S.prosError) return `
+    <div class="empty"><p>Falta crear las tablas de prospectos en Supabase. Corré el archivo <b>prospectos.sql</b> en el SQL Editor y recargá esta página.</p>
+    <p style="font-size:13px">Detalle: ${esc(S.prosError)}</p></div>`;
+  const hoy = todayStr(), q = S.buscaPros.trim().toLowerCase();
+  let lista = S.prospectos.filter(p => S.prosFiltro === 'todos' || !PROS_CERRADOS.includes(p.estado));
+  if (q) lista = lista.filter(p => [p.nombre, p.empresa, p.rubro, p.telefono, p.email].some(v => (v || '').toLowerCase().includes(q)));
+  const activo = p => !PROS_CERRADOS.includes(p.estado);
+  const grupos = [
+    ['Para contactar', lista.filter(p => activo(p) && p.proximo_contacto && p.proximo_contacto <= hoy), true],
+    ['Seguimientos programados', lista.filter(p => activo(p) && p.proximo_contacto && p.proximo_contacto > hoy)],
+    ['Sin fecha de seguimiento', lista.filter(p => activo(p) && !p.proximo_contacto)],
+    ['Cerrados', lista.filter(p => !activo(p))]
+  ].filter(g => g[1].length);
+  grupos.forEach(g => { if (g[0] !== 'Cerrados') g[1].sort((a, b) => (a.proximo_contacto || '9') .localeCompare(b.proximo_contacto || '9')); });
+  return `
+    <div class="toolrow" style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:16px">
+      <input id="psearch" class="search" type="search" placeholder="Buscar por nombre, empresa o rubro" value="${esc(S.buscaPros)}" aria-label="Buscar prospectos">
+      <div class="seg2" role="group" aria-label="Filtro">
+        <button class="${S.prosFiltro === 'activos' ? 'on' : ''}" data-action="ag-pros-filtro" data-v="activos">Activos</button>
+        <button class="${S.prosFiltro === 'todos' ? 'on' : ''}" data-action="ag-pros-filtro" data-v="todos">Todos</button>
+      </div>
+      <button class="ghost" data-action="ag-plantillas">Plantillas de mensaje</button>
+      <button class="ghost" data-action="ag-firma">Mi firma</button>
+    </div>
+    ${S.mostrarFirma ? formFirma() : ''}
+    ${S.mostrarPlantillas ? vPlantillas() : ''}
+    ${S.editPros ? formPros() : ''}
+    <div id="proslist">${grupos.length ? grupos.map(([t, arr, late]) => `
+      <section class="grp"><h2 class="gh ${late ? 'late' : ''}">${t}<span>${arr.length}</span></h2>${arr.map(rowPros).join('')}</section>`).join('')
+      : `<div class="empty"><p>${S.prospectos.length ? 'No hay prospectos con ese filtro.' : 'Todavía no cargaste prospectos. Sumá a la primera persona a la que quieras escribirle.'}</p></div>`}</div>`;
+}
+function rowPros(p) {
+  const hoy = todayStr(), late = p.proximo_contacto && p.proximo_contacto <= hoy && !PROS_CERRADOS.includes(p.estado);
+  const via = p.telefono ? p.telefono : p.email ? p.email : p.instagram ? '@' + p.instagram.replace(/^@/, '') : '';
+  return `
+    <div class="pros" role="button" tabindex="0" data-action="ag-edit-pros" data-id="${esc(p.id)}">
+      <div>
+        <div><strong>${esc(p.nombre)}</strong>${p.empresa ? `<span class="pemp">${esc(p.empresa)}</span>` : ''}</div>
+        <div class="pmeta">
+          ${p.rubro ? `<span>${esc(p.rubro)}</span>` : ''}
+          ${via ? `<span>${esc(via)}</span>` : ''}
+          ${p.proximo_contacto ? `<span class="${late ? 'late' : ''}">Contactar: ${fmtRel(p.proximo_contacto)}</span>` : ''}
+          ${p.ultimo_contacto ? `<span>Último contacto: ${fmtRel(p.ultimo_contacto)}</span>` : ''}
+        </div>
+      </div>
+      ${tag(L.pros[p.estado] || p.estado, p.estado)}
+    </div>`;
+}
+function optsEstadoPros(sel) {
+  return Object.entries(L.pros).map(([k, v]) => `<option value="${k}" ${k === (sel || 'nuevo') ? 'selected' : ''}>${v}</option>`).join('');
+}
+function optsRemitentes() {
+  const cur = S.genRemitente || S.session.user.id;
+  return remitentes().map(r => `<option value="${esc(r.id)}" ${r.id === cur ? 'selected' : ''}>${esc(r.nombre || r.email)}</option>`).join('');
+}
+function formPros() {
+  const nuevo = S.editPros === 'new';
+  const p = nuevo ? {} : (S.prospectos.find(x => x.id === S.editPros) || {});
+  const pl = plantillaActual();
+  return `
+    <div class="editbox" style="margin-bottom:18px">
+      <form id="fpros" data-form="ag-pros-save">
+        <h3>${nuevo ? 'Nuevo prospecto' : esc(p.nombre || 'Prospecto')}</h3>
+        <div class="two">
+          <div><label for="pn">Nombre</label><input id="pn" name="nombre" required maxlength="120" value="${esc(p.nombre || '')}" placeholder="Ej: Marcos"></div>
+          <div><label for="pe">Empresa</label><input id="pe" name="empresa" maxlength="120" value="${esc(p.empresa || '')}" placeholder="Ej: Ferretería López"></div>
+        </div>
+        <div class="two">
+          <div><label for="pr">Rubro</label><input id="pr" name="rubro" maxlength="80" value="${esc(p.rubro || '')}" placeholder="Ej: ferretería, gimnasio, taller"></div>
+          <div><label for="ps">Estado</label><select id="ps" name="estado">${optsEstadoPros(p.estado)}</select></div>
+        </div>
+        <div class="two">
+          <div><label for="pt">Teléfono / WhatsApp</label><input id="pt" name="telefono" maxlength="40" value="${esc(p.telefono || '')}" placeholder="3764 123456"></div>
+          <div><label for="pm">Mail</label><input id="pm" name="email" type="email" maxlength="120" value="${esc(p.email || '')}"></div>
+        </div>
+        <div class="two">
+          <div><label for="pi">Instagram</label><input id="pi" name="instagram" maxlength="80" value="${esc(p.instagram || '')}" placeholder="usuario"></div>
+          <div><label for="pu">Próximo contacto</label><input id="pu" type="date" name="proximo_contacto" value="${esc(p.proximo_contacto || '')}"></div>
+        </div>
+        <label for="po">Notas</label><textarea id="po" name="notas" style="min-height:70px">${esc(p.notas || '')}</textarea>
+        <div class="formrow">
+          ${nuevo ? '<span></span>' : `<button type="button" class="danger" data-action="ag-del-pros" data-id="${esc(p.id)}">Eliminar</button>`}
+          <span style="display:flex;gap:8px"><button type="button" class="ghost" data-action="ag-cancel">Cerrar</button><button class="btn">Guardar</button></span>
+        </div>
+      </form>
+      <div class="gen">
+        <h3>Mensaje para ${esc(p.nombre || 'este prospecto')}</h3>
+        ${pl ? `
+        <div class="two">
+          <div><label for="gp">Plantilla</label><select id="gp" data-action="ag-gen-pl">${S.plantillas.map(x => `<option value="${esc(x.id)}" ${x.id === pl.id ? 'selected' : ''}>${esc(x.nombre)} (${esc(CANALES[x.canal] || x.canal)})</option>`).join('')}</select></div>
+          <div><label for="gr">Escribe</label><select id="gr" data-action="ag-gen-rem">${optsRemitentes()}</select></div>
+        </div>
+        <label for="msgout">Mensaje (podés editarlo antes de enviar)</label>
+        <textarea id="msgout" style="min-height:190px">${esc(textoGenerado(false))}</textarea>
+        <div class="btnrow">
+          <button type="button" class="ghost" data-action="ag-copy">Copiar</button>
+          <button type="button" class="ghost" data-action="ag-wa">Abrir WhatsApp</button>
+          <button type="button" class="ghost" data-action="ag-mail">Abrir mail</button>
+          ${nuevo ? '' : `<button type="button" class="btn" data-action="ag-contactado">Ya lo contacté</button>`}
+        </div>
+        <p class="hint">${nuevo ? 'Guardá el prospecto para registrar el contacto.' : '“Ya lo contacté” pasa el estado a Contactado y agenda el próximo seguimiento en 3 días.'} Si el mensaje no tiene tu nombre o título, cargalos en “Mi firma”.</p>` : `<p class="help">No hay plantillas. Creá una en “Plantillas de mensaje”.</p>`}
+      </div>
+    </div>`;
+}
+function vPlantillas() {
+  const ed = S.editPlantilla;
+  const p = ed && ed !== 'new' ? (S.plantillas.find(x => x.id === ed) || {}) : {};
+  return `
+    <div class="editbox" style="margin-bottom:18px">
+      <h3>Plantillas de mensaje</h3>
+      <p class="help">Variables: {{nombre}} {{empresa}} {{rubro}} {{remitente}} {{titulo}} {{agenda_link}}. Lo que escribas entre [[ ]] solo aparece si todas las variables de adentro tienen dato. En mails, la primera línea puede ser “Asunto: …”.</p>
+      ${S.plantillas.map(x => `<div class="pros" role="button" tabindex="0" data-action="ag-edit-plantilla" data-id="${esc(x.id)}"><div><strong>${esc(x.nombre)}</strong><span class="pemp">${esc(CANALES[x.canal] || x.canal)}</span></div></div>`).join('')}
+      ${ed ? `
+      <form data-form="ag-plantilla-save" style="margin-top:12px">
+        <div class="two">
+          <div><label for="ln" style="margin-top:0">Nombre</label><input id="ln" name="nombre" required maxlength="80" value="${esc(p.nombre || '')}"></div>
+          <div><label for="lc" style="margin-top:0">Canal</label><select id="lc" name="canal">${Object.entries(CANALES).map(([k, v]) => `<option value="${k}" ${k === (p.canal || 'whatsapp') ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
+        </div>
+        <label for="lt">Texto</label><textarea id="lt" name="texto" required style="min-height:170px">${esc(p.texto || '')}</textarea>
+        <div class="formrow">
+          ${ed === 'new' ? '<span></span>' : `<button type="button" class="danger" data-action="ag-del-plantilla" data-id="${esc(ed)}">Eliminar</button>`}
+          <span style="display:flex;gap:8px"><button type="button" class="ghost" data-action="ag-cancel-plantilla">Cancelar</button><button class="btn">Guardar plantilla</button></span>
+        </div>
+      </form>` : `<div class="btnrow"><button type="button" class="ghost" data-action="ag-new-plantilla">Nueva plantilla</button><button type="button" class="ghost" data-action="ag-cancel">Cerrar</button></div>`}
+    </div>`;
+}
+function formFirma() {
+  const me = S.perfiles[S.session.user.id] || S.perfil || {};
+  return `
+    <form class="editbox" data-form="ag-firma-save" style="margin-bottom:18px">
+      <h3>Mi firma</h3>
+      <p class="help">Así te presentás en los mensajes. Cada uno carga la suya con su propio usuario.</p>
+      <div class="two">
+        <div><label for="fn" style="margin-top:0">Nombre y apellido</label><input id="fn" name="nombre" required maxlength="80" value="${esc(me.nombre || '')}" placeholder="Fabrizio Tagliabue"></div>
+        <div><label for="ft" style="margin-top:0">Título o profesión</label><input id="ft" name="titulo" maxlength="80" value="${esc(me.titulo || '')}" placeholder="Ingeniero Industrial"></div>
+      </div>
+      <div class="formrow"><span></span><span style="display:flex;gap:8px"><button type="button" class="ghost" data-action="ag-cancel">Cancelar</button><button class="btn">Guardar firma</button></span></div>
+    </form>`;
+}
+
+async function prosClick(a, el) {
+  const id = el.dataset.id;
+  if (a === 'ag-new-pros') { S.agTab = 'pros'; S.editPros = 'new'; S.mostrarPlantillas = false; S.mostrarFirma = false; S.msgEditado = false; render(); $('#pn')?.focus(); }
+  else if (a === 'ag-edit-pros') { S.editPros = id; S.msgEditado = false; render(); window.scrollTo(0, 0); }
+  else if (a === 'ag-cal-pros') { S.agTab = 'pros'; S.editPros = id; S.msgEditado = false; render(); window.scrollTo(0, 0); }
+  else if (a === 'ag-pros-filtro') { S.prosFiltro = el.dataset.v; render(); }
+  else if (a === 'ag-plantillas') { S.mostrarPlantillas = !S.mostrarPlantillas; S.mostrarFirma = false; S.editPlantilla = null; render(); }
+  else if (a === 'ag-firma') { S.mostrarFirma = !S.mostrarFirma; S.mostrarPlantillas = false; render(); $('#fn')?.focus(); }
+  else if (a === 'ag-new-plantilla') { S.editPlantilla = 'new'; render(); $('#ln')?.focus(); }
+  else if (a === 'ag-edit-plantilla') { S.editPlantilla = id; render(); $('#ln')?.focus(); }
+  else if (a === 'ag-cancel-plantilla') { S.editPlantilla = null; render(); }
+  else if (a === 'ag-copy') {
+    const t = $('#msgout')?.value || '';
+    try { await navigator.clipboard.writeText(t); toast('Mensaje copiado'); }
+    catch { $('#msgout')?.select(); toast('Copialo con Ctrl+C', true); }
+  }
+  else if (a === 'ag-wa') {
+    const num = waNumero(datosPros(true).telefono);
+    if (!num) return toast('Cargá el teléfono del prospecto', true);
+    window.open(`https://wa.me/${num}?text=${encodeURIComponent($('#msgout')?.value || '')}`, '_blank', 'noopener');
+  }
+  else if (a === 'ag-mail') {
+    const mail = datosPros(true).email;
+    if (!mail) return toast('Cargá el mail del prospecto', true);
+    const { asunto, cuerpo } = partesMail($('#msgout')?.value || '');
+    location.href = `mailto:${encodeURIComponent(mail)}?subject=${encodeURIComponent(asunto)}&body=${encodeURIComponent(cuerpo)}`;
+  }
+  else if (a === 'ag-contactado') {
+    const p = S.prospectos.find(x => x.id === S.editPros); if (!p) return;
+    const row = {
+      estado: p.estado === 'nuevo' ? 'contactado' : p.estado,
+      ultimo_contacto: todayStr(), proximo_contacto: addDays(3),
+      notas: [p.notas, `${todayStr()}: mensaje enviado`].filter(Boolean).join('\n')
+    };
+    const { error } = await sb.from('prospectos').update(row).eq('id', p.id);
+    if (error) return toast(error.message, true);
+    await loadProspectos(); render(); toast('Contacto registrado. Seguimiento en 3 días');
+  }
+  else if (a === 'ag-del-pros') {
+    if (!confirm('¿Eliminar este prospecto? No se puede deshacer.')) return;
+    const { error } = await sb.from('prospectos').delete().eq('id', id);
+    if (error) return toast(error.message, true);
+    S.editPros = null; await loadProspectos(); render(); toast('Prospecto eliminado');
+  }
+  else if (a === 'ag-del-plantilla') {
+    if (!confirm('¿Eliminar esta plantilla?')) return;
+    const { error } = await sb.from('plantillas_mensaje').delete().eq('id', id);
+    if (error) return toast(error.message, true);
+    S.editPlantilla = null; S.genPlantilla = ''; await loadProspectos(); render(); toast('Plantilla eliminada');
+  }
+}
+async function prosSubmit(kind, fd) {
+  const uid = S.session.user.id;
+  if (kind === 'ag-pros-save') {
+    const t = k => (fd.get(k) || '').trim() || null;
+    const row = {
+      nombre: fd.get('nombre').trim(), empresa: t('empresa'), rubro: t('rubro'), estado: fd.get('estado'),
+      telefono: t('telefono'), email: t('email'), instagram: t('instagram'),
+      proximo_contacto: fd.get('proximo_contacto') || null, notas: t('notas')
+    };
+    if (S.editPros === 'new') {
+      const { data, error } = await sb.from('prospectos').insert({ ...row, responsable_id: uid }).select().single();
+      if (error) return toast(error.message, true);
+      S.editPros = data.id;
+    } else {
+      const { error } = await sb.from('prospectos').update(row).eq('id', S.editPros);
+      if (error) return toast(error.message, true);
+    }
+    S.msgEditado = false; await loadProspectos(); render(); toast('Prospecto guardado');
+  }
+  else if (kind === 'ag-plantilla-save') {
+    const row = { nombre: fd.get('nombre').trim(), canal: fd.get('canal'), texto: fd.get('texto') };
+    const { error } = S.editPlantilla === 'new'
+      ? await sb.from('plantillas_mensaje').insert(row)
+      : await sb.from('plantillas_mensaje').update(row).eq('id', S.editPlantilla);
+    if (error) return toast(error.message, true);
+    S.editPlantilla = null; await loadProspectos(); render(); toast('Plantilla guardada');
+  }
+  else if (kind === 'ag-firma-save') {
+    const { error } = await sb.from('perfiles').update({ nombre: fd.get('nombre').trim(), titulo: (fd.get('titulo') || '').trim() || null }).eq('id', uid);
+    if (error) return toast(error.message.includes('titulo') ? 'Falta correr prospectos.sql en Supabase' : error.message, true);
+    S.perfil.nombre = fd.get('nombre').trim();
+    S.mostrarFirma = false; await loadProspectos(); render(); toast('Firma guardada');
+  }
+}
+// regenerar el mensaje mientras se completa el formulario (si no lo editaste a mano)
+document.addEventListener('input', e => {
+  if (e.target.id === 'psearch') { S.buscaPros = e.target.value; const l = $('#proslist'); if (l) { const keep = S.buscaPros; render(); const i = $('#psearch'); if (i) { i.focus(); i.setSelectionRange(keep.length, keep.length); } } return; }
+  if (e.target.id === 'msgout') { S.msgEditado = true; return; }
+  if (e.target.closest && e.target.closest('#fpros') && !S.msgEditado) {
+    const o = $('#msgout'); if (o) o.value = textoGenerado(true);
+  }
+});
+
 /* ----- acciones de la agenda ----- */
 async function agClick(a, el) {
   if (a === 'ag-toggle') return; // lo maneja "change"
+  if (/^ag-(new-pros|edit-pros|cal-pros|pros-filtro|plantillas|firma|new-plantilla|edit-plantilla|cancel-plantilla|copy|wa|mail|contactado|del-pros|del-plantilla)$/.test(a)) return prosClick(a, el);
   const id = el.dataset.id;
-  if (a === 'ag-tab') { S.agTab = el.dataset.v; S.editTarea = null; S.editNota = null; render(); }
+  if (a === 'ag-tab') { S.agTab = el.dataset.v; S.editTarea = null; S.editNota = null; S.editPros = null; render(); }
   else if (a === 'ag-edit-tarea') { S.editTarea = id; render(); $('#et')?.focus(); }
-  else if (a === 'ag-cancel') { S.editTarea = null; S.editNota = null; render(); }
+  else if (a === 'ag-cancel') { S.editTarea = null; S.editNota = null; S.editPros = null; S.editPlantilla = null; S.mostrarPlantillas = false; S.mostrarFirma = false; render(); }
   else if (a === 'ag-hechas') { S.mostrarHechas = !S.mostrarHechas; render(); }
   else if (a === 'ag-new-nota') { S.editNota = 'new'; render(); $('#nn')?.focus(); }
   else if (a === 'ag-edit-nota') { S.editNota = id; render(); window.scrollTo(0, 0); $('#nn')?.focus(); }
@@ -963,6 +1261,7 @@ async function agToggle(el) {
   await loadAgenda(); render();
 }
 async function agSubmit(kind, fd) {
+  if (/^ag-(pros|plantilla|firma)-save$/.test(kind)) return prosSubmit(kind, fd);
   const uid = S.session.user.id;
   if (kind === 'ag-tarea-add') {
     const row = {
@@ -1067,6 +1366,10 @@ document.addEventListener('change', async e => {
     await refreshProyectos(); render(); toast('Etapa actualizada');
   }
   else if (a === 'ag-toggle') agToggle(el);
+  else if (a === 'ag-gen-pl' || a === 'ag-gen-rem') {
+    if (a === 'ag-gen-pl') S.genPlantilla = el.value; else S.genRemitente = el.value;
+    S.msgEditado = false; const o = $('#msgout'); if (o) o.value = textoGenerado(true);
+  }
 });
 
 document.addEventListener('submit', async e => {
