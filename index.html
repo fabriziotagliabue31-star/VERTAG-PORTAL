@@ -224,6 +224,31 @@
     .calbar h2{font-size:22px}
   }
 
+  /* ---------- prospectos ---------- */
+  .t-nuevo{--c:#5B6878}
+  .t-contactado{--c:#1F5DAA}
+  .t-respondio{--c:#A86400}
+  .t-reunion{--c:#C25100}
+  .t-propuesta{--c:#6D3FC0}
+  .t-ganado{--c:#0F8A5F}
+  .t-perdido{--c:#8A94A0}
+  .seg2{max-width:100%;overflow-x:auto}
+  .pros{display:flex;justify-content:space-between;align-items:center;gap:14px;background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:13px 16px;margin-bottom:8px;cursor:pointer}
+  .pros:hover{border-color:var(--ink)}
+  .pros strong{font-weight:600}
+  .pros .pemp{color:var(--muted);margin-left:8px}
+  .pros .pmeta{display:flex;flex-wrap:wrap;gap:2px 16px;color:var(--muted);font-size:14px;margin-top:3px}
+  .pros .pmeta .late{color:var(--bad);font-weight:500}
+  .editbox h3{font:600 18px/1.3 var(--text);letter-spacing:0}
+  .help{color:var(--muted);font-size:14px;margin:4px 0 12px}
+  .gen{margin-top:22px;padding-top:16px;border-top:1px solid var(--line)}
+  .btnrow{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+  .hint{color:var(--muted);font-size:13px;margin-top:8px}
+  .chip.pr{background:#EEE6FB;color:#4B2A8F}
+  .hitoitem.pr{border-color:#B79BE6;color:#4B2A8F}
+  .hitoitem.pr .linkbtn{align-self:flex-start;margin-top:2px;font-size:14px}
+  @media(max-width:560px){.seg2 button{padding:7px 11px}.pros{align-items:flex-start;flex-direction:column}}
+
   /* ---------- acceso ---------- */
   .auth{display:grid;grid-template-columns:minmax(0,1.05fr) minmax(0,1fr);min-height:100vh}
   .auth-brand{background:var(--ink);color:#fff;padding:48px clamp(24px,5vw,72px);display:flex;flex-direction:column;justify-content:space-between;gap:40px}
@@ -271,6 +296,7 @@
 const SUPABASE_URL      = 'https://krvwdjzhknoulekvbdgb.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_0Tj2xN2sc63998srKWfJiw_a6DnzfAm';
 const WHATSAPP_VERTAG   = '5493764380293';
+const AGENDA_LINK       = 'https://cal.com/vertag/llamada-de-20-minutos-con-vertag';  // se usa en los mensajes a prospectos
 
 /* ---------- utilidades ---------- */
 const sb = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
@@ -307,7 +333,11 @@ const S = {
   // agenda personal (solo administradores)
   tareas: [], notas: [], agendaError: '', agTab: 'tareas', agInit: false,
   mostrarHechas: false, editTarea: null, editNota: null, buscaNota: '',
-  calMes: { y: new Date().getFullYear(), m: new Date().getMonth() }, calDia: null
+  calMes: { y: new Date().getFullYear(), m: new Date().getMonth() }, calDia: null,
+  // prospectos (compartidos entre administradores)
+  prospectos: [], plantillas: [], prosError: '', editPros: null, editPlantilla: null,
+  mostrarPlantillas: false, mostrarFirma: false, prosFiltro: 'activos', buscaPros: '',
+  genPlantilla: '', genRemitente: '', msgEditado: false
 };
 const isAdmin = () => S.perfil?.rol === 'admin';
 const openCount = () => S.tickets.filter(t => !['resuelto','cerrado'].includes(t.estado)).length;
@@ -355,6 +385,7 @@ async function loadAll() {
     S.clientes = Object.fromEntries((c.data || []).map(x => [x.id, x.nombre]));
     S.perfiles = Object.fromEntries((pf.data || []).map(x => [x.id, x]));
     await loadAgenda();
+    await loadProspectos();
     if (!S.agInit) { S.view = 'agenda'; S.agInit = true; }   // el admin arranca en su agenda
   }
   render();
@@ -627,7 +658,9 @@ const fmtRel = d => {
   const [, m, dd] = d.split('-'); return `${dd}/${m}`;
 };
 const PRIO_RANK = { urgente: 4, alta: 3, media: 2, baja: 1 };
-const agVencen = () => { const h = todayStr(); return S.tareas.filter(t => !t.hecha && t.fecha && t.fecha <= h).length; };
+const PROS_CERRADOS = ['ganado', 'perdido'];
+const segPendientes = () => { const h = todayStr(); return S.prospectos.filter(p => !PROS_CERRADOS.includes(p.estado) && p.proximo_contacto && p.proximo_contacto <= h).length; };
+const agVencen = () => { const h = todayStr(); return S.tareas.filter(t => !t.hecha && t.fecha && t.fecha <= h).length + segPendientes(); };
 const optsClientes = sel => `<option value="">Sin cliente</option>` +
   Object.entries(S.clientes).sort((a, b) => a[1].localeCompare(b[1]))
     .map(([id, n]) => `<option value="${esc(id)}" ${sel === id ? 'selected' : ''}>${esc(n)}</option>`).join('');
@@ -658,8 +691,13 @@ function vAgenda() {
   const hoy = todayStr();
   const venc = S.tareas.filter(t => !t.hecha && t.fecha && t.fecha < hoy).length;
   const hoyN = S.tareas.filter(t => !t.hecha && t.fecha === hoy).length;
-  const lead = (venc || hoyN)
-    ? `Tenés ${plural(hoyN, 'tarea para hoy', 'tareas para hoy')}${venc ? ` y ${plural(venc, 'atrasada', 'atrasadas')}` : ''}.`
+  const segN = segPendientes();
+  const partes = [];
+  if (hoyN) partes.push(plural(hoyN, 'tarea para hoy', 'tareas para hoy'));
+  if (venc) partes.push(plural(venc, 'tarea atrasada', 'tareas atrasadas'));
+  if (segN) partes.push(plural(segN, 'prospecto para contactar', 'prospectos para contactar'));
+  const lead = partes.length
+    ? `Tenés ${partes.length > 1 ? partes.slice(0, -1).join(', ') + ' y ' + partes[partes.length - 1] : partes[0]}.`
     : 'No tenés nada urgente para hoy.';
   return `
     <div class="pagehead"><h1>Agenda</h1><p class="lead">${lead}</p></div>
@@ -667,11 +705,13 @@ function vAgenda() {
       <div class="seg2" role="group" aria-label="Sección">
         <button class="${S.agTab === 'tareas' ? 'on' : ''}" data-action="ag-tab" data-v="tareas">Tareas</button>
         <button class="${S.agTab === 'cal' ? 'on' : ''}" data-action="ag-tab" data-v="cal">Calendario</button>
+        <button class="${S.agTab === 'pros' ? 'on' : ''}" data-action="ag-tab" data-v="pros">Prospectos</button>
         <button class="${S.agTab === 'notas' ? 'on' : ''}" data-action="ag-tab" data-v="notas">Notas</button>
       </div>
-      ${S.agTab === 'notas' ? `<button class="btn" data-action="ag-new-nota">Nueva nota</button>` : ''}
+      ${S.agTab === 'notas' ? `<button class="btn" data-action="ag-new-nota">Nueva nota</button>`
+        : S.agTab === 'pros' && !S.prosError ? `<button class="btn" data-action="ag-new-pros">Nuevo prospecto</button>` : ''}
     </div>
-    ${S.agTab === 'tareas' ? vTareas() : S.agTab === 'cal' ? vCalendario() : vNotas()}`;
+    ${S.agTab === 'tareas' ? vTareas() : S.agTab === 'cal' ? vCalendario() : S.agTab === 'pros' ? vProspectos() : vNotas()}`;
 }
 
 /* ----- tareas ----- */
@@ -748,19 +788,22 @@ const ordenTareas = (a, b) => (Number(a.hecha) - Number(b.hecha)) || (PRIO_RANK[
 
 // Tareas por fecha y etapas de proyectos por fecha objetivo
 function calData() {
-  const tb = {}, hb = {};
+  const tb = {}, hb = {}, pb = {};
   S.tareas.forEach(t => { if (t.fecha) (tb[t.fecha] ||= []).push(t); });
   const pn = Object.fromEntries(S.proyectos.map(p => [p.id, p.nombre]));
   Object.values(S.hitosAll).flat().forEach(h => {
     if (h.fecha_objetivo) (hb[h.fecha_objetivo] ||= []).push({ ...h, proyecto: pn[h.proyecto_id] || '' });
   });
-  return { tb, hb };
+  S.prospectos.forEach(p => {
+    if (p.proximo_contacto && !PROS_CERRADOS.includes(p.estado)) (pb[p.proximo_contacto] ||= []).push(p);
+  });
+  return { tb, hb, pb };
 }
 
 function vCalendario() {
   const { y, m } = S.calMes;
   const hoy = todayStr(), dia = S.calDia || hoy;
-  const { tb, hb } = calData();
+  const { tb, hb, pb } = calData();
   const first = new Date(y, m, 1);
   const dow = (first.getDay() + 6) % 7;               // la semana arranca el lunes
   const dim = new Date(y, m + 1, 0).getDate();
@@ -773,7 +816,8 @@ function vCalendario() {
     const hs = hb[s] || [];
     const items = [
       ...ts.map(t => `<button class="chip p-${esc(t.prioridad)} ${t.hecha ? 'done' : ''}" draggable="true" data-drag="${esc(t.id)}" data-action="ag-cal-chip" data-id="${esc(t.id)}" data-d="${s}" title="${esc(t.titulo)}">${esc(t.titulo)}</button>`),
-      ...hs.map(h => `<button class="chip hito ${h.completado ? 'done' : ''}" data-action="ag-cal-dia" data-d="${s}" title="${esc('Etapa: ' + h.nombre + (h.proyecto ? ' (' + h.proyecto + ')' : ''))}">Etapa: ${esc(h.nombre)}</button>`)
+      ...hs.map(h => `<button class="chip hito ${h.completado ? 'done' : ''}" data-action="ag-cal-dia" data-d="${s}" title="${esc('Etapa: ' + h.nombre + (h.proyecto ? ' (' + h.proyecto + ')' : ''))}">Etapa: ${esc(h.nombre)}</button>`),
+      ...(pb[s] || []).map(p => `<button class="chip pr" data-action="ag-cal-pros" data-id="${esc(p.id)}" title="${esc('Contactar a ' + p.nombre)}">Contactar: ${esc(p.nombre)}</button>`)
     ];
     cells += `
       <div class="cal-cell ${d.getMonth() !== m ? 'off' : ''} ${s === hoy ? 'today' : ''} ${s === dia ? 'sel' : ''} ${i >= total - 7 ? 'lr' : ''}" data-action="ag-cal-dia" data-drop="${s}" data-d="${s}">
@@ -792,20 +836,22 @@ function vCalendario() {
     </div>
     <div class="calwrap">
       <div class="calgrid" aria-label="Calendario de ${esc(titulo)}">${DIAS.map(n => `<div class="calhead">${n}</div>`).join('')}${cells}</div>
-      ${vDiaPanel(dia, tb, hb)}
+      ${vDiaPanel(dia, tb, hb, pb)}
     </div>`;
 }
 
-function vDiaPanel(d, tb, hb) {
+function vDiaPanel(d, tb, hb, pb) {
   const [y, m, dd] = d.split('-').map(Number);
   const titulo = cap(new Date(y, m - 1, dd).toLocaleDateString('es-AR', { weekday: 'long', day: 'numeric', month: 'long' }));
   const ts = (tb[d] || []).slice().sort(ordenTareas);
   const hs = hb[d] || [];
+  const ps = pb[d] || [];
   return `
     <aside class="panel daypanel">
       <h2>${esc(titulo)}</h2>
       ${hs.map(h => `<div class="hitoitem ${h.completado ? 'done' : ''}"><span>Etapa: <b>${esc(h.nombre)}</b>${h.completado ? ' (completada)' : ''}</span><small>${esc(h.proyecto)}</small></div>`).join('')}
-      ${ts.length ? ts.map(rowTarea).join('') : (hs.length ? '' : `<p class="none">No hay nada agendado este día.</p>`)}
+      ${ps.map(p => `<div class="hitoitem pr"><span>Contactar a <b>${esc(p.nombre)}</b>${p.empresa ? ' (' + esc(p.empresa) + ')' : ''}</span><button class="linkbtn" data-action="ag-cal-pros" data-id="${esc(p.id)}">Abrir y armar el mensaje</button></div>`).join('')}
+      ${ts.length ? ts.map(rowTarea).join('') : (hs.length || ps.length ? '' : `<p class="none">No hay nada agendado este día.</p>`)}
       <form class="dayadd" data-form="ag-tarea-add">
         <input type="hidden" name="fecha" value="${esc(d)}">
         <label for="dt">Agregar tarea para este día</label>
